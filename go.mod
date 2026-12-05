@@ -1,6 +1,6 @@
 module github.com/forgewarden/cantina-band
 
-go 1.26.7
+go 1.27.4
 
 require (
 	github.com/disgoorg/disgo v0.19.6
