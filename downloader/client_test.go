@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -32,6 +33,21 @@ func TestClientReturnsCachedTrack(t *testing.T) {
 	}
 	if filename != "Cantina Band [abc123].dca" || title != "Cantina Band" {
 		t.Fatalf("unexpected track: %q, %q", filename, title)
+	}
+}
+
+func TestClientRejectsOversizedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(response{Status: "ready", Title: strings.Repeat("a", maxResponseSize)})
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := client.Download(context.Background(), "track"); err == nil || !strings.Contains(err.Error(), "response is too large") {
+		t.Fatalf("expected response size error; got %v", err)
 	}
 }
 

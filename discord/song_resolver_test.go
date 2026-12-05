@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/disgoorg/snowflake/v2"
 )
 
 type countingDownloader struct {
@@ -97,5 +99,32 @@ func TestSongResolverUsesLocalTrackWithoutDownloader(t *testing.T) {
 	}
 	if got := d.count(); got != 0 {
 		t.Fatalf("downloaded local track %d times", got)
+	}
+}
+
+func TestSongResolverLimitsPendingRequests(t *testing.T) {
+	r := newSongResolver(t.TempDir(), nil)
+	releases := make([]func(), 0, maxPendingRequests)
+	for i := range maxPendingRequests {
+		guildID := snowflake.ID(i/maxPendingRequestsPerGuild + 1)
+		release, ok := r.reserve(guildID)
+		if !ok {
+			t.Fatalf("request %d was rejected early", i)
+		}
+		releases = append(releases, release)
+		if i == maxPendingRequestsPerGuild-1 {
+			if _, ok := r.reserve(guildID); ok {
+				t.Fatal("accepted a request over the per-guild limit")
+			}
+		}
+	}
+	if _, ok := r.reserve(100); ok {
+		t.Fatal("accepted a request over the global limit")
+	}
+	for _, release := range releases {
+		release()
+	}
+	if r.pending != 0 || len(r.byGuild) != 0 {
+		t.Fatal("released reservations still count toward the limits")
 	}
 }

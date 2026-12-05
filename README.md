@@ -76,7 +76,9 @@ Command-line flags take precedence over their corresponding environment variable
 | `-downloader-timeout` | `DOWNLOADER_TIMEOUT` | `20m` | Timeout for downloader requests |
 | `-auto-disconnect-delay` | `AUTO_DISCONNECT_DELAY` | `30s` | Delay before disconnecting from an idle voice channel |
 
-The downloader is only contacted when no local track matches. Successful downloads are also remembered by request during the bot's lifetime, so repeating a URL or other request that differs from the saved filename reuses the local file. This request cache resets when the bot restarts; saved `.dca` files remain available through normal filename matching. The downloader must publish the returned `.dca` file into the same music directory visible to Cantina Band; use a shared volume when the services run in separate containers.
+The downloader is only contacted when no local track matches. The bot caches up to 1,024 successful download requests, so a repeated request can reuse the local file even when the query differs from the saved filename. This cache resets when the bot restarts; saved `.dca` files remain available through normal filename matching. The downloader must publish the returned `.dca` file into the same music directory visible to Cantina Band; use a shared volume when the services run in separate containers.
+
+The bot handles up to four pending song requests per server and sixteen across all servers. These limits cover local lookups and downloads before a track is added to the playback queue.
 
 The `-token` flag takes precedence over `TOKEN`, which takes precedence over `TOKEN_FILE`.
 
