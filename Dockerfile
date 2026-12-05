@@ -33,5 +33,5 @@ COPY --from=builder --chown=nonroot:nonroot --chmod=0555 /out/cantina-band /app/
 
 ENV MUSIC_DIR=/music
 
-USER nonroot:nonroot
+USER 65532:65532
 ENTRYPOINT ["/app/cantina-band"]
