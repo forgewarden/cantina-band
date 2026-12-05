@@ -152,6 +152,8 @@ The user running `!play` must be connected to a voice channel.
 
 Queues hold up to 10 waiting tracks. By default, the bot disconnects from voice 30 seconds after playback finishes if no new track is added. Configure the delay with `-auto-disconnect-delay` or `AUTO_DISCONNECT_DELAY` using a positive Go duration such as `2m`.
 
+Gateway reconnects are limited to at most 10 attempts per hour, with at least one minute between attempts, including after short-lived successful connections. The bot stops reconnecting on terminal Discord gateway errors (such as an invalid token or disallowed intents) and waits for shutdown instead of entering a connection loop. A reset token must be replaced in your token file or environment, then the bot restarted; do not commit it to the repository. If you use a container restart policy, check for repeated startup failures before restarting it.
+
 ## Prepare Music
 
 Only `.dca` files directly inside the music directory are indexed; subdirectories are not scanned. File names, without the `.dca` extension, are used as song names.
