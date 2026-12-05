@@ -1,8 +1,6 @@
 package discord
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -61,17 +59,9 @@ func songRequestHandler(s *bot.Client, m *events.MessageCreate) {
 		return
 	}
 
-	// Resolve locally first. The optional downloader only runs for a genuine miss.
-	songPath, songName, err := fuzzyFindSong(musicDir, songRequest)
-	if errors.Is(err, ErrSongNotFound) && downloaderClient != nil {
+	songPath, songName, err := trackResolver.resolve(songRequest, func() {
 		sendMessage(s, m.ChannelID, fmt.Sprintf("**%s** is not in the local library. Downloading it now...", songRequest))
-
-		filename, title, downloadErr := downloaderClient.Download(context.Background(), songRequest)
-		if downloadErr == nil {
-			songPath, songName, downloadErr = downloadedSong(musicDir, filename, title)
-		}
-		err = downloadErr
-	}
+	})
 	if err != nil {
 		log.Println("error resolving song:", err)
 		sendMessage(s, m.ChannelID, fmt.Sprintf("Could not find song: %s", songRequest))
