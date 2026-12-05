@@ -5,6 +5,14 @@ import (
 	"errors"
 	"strings"
 	"sync"
+
+	"github.com/disgoorg/snowflake/v2"
+)
+
+const (
+	maxPendingRequestsPerGuild = 4
+	maxPendingRequests         = 16
+	maxCachedTracks            = 1024
 )
 
 type resolvedTrack struct {
@@ -26,14 +34,37 @@ type songResolver struct {
 	mu         sync.Mutex
 	tracks     map[string]resolvedTrack
 	locks      map[string]*queryLock
+	pending    int
+	byGuild    map[snowflake.ID]int
 }
 
 func newSongResolver(dir string, downloader TrackDownloader) *songResolver {
 	return &songResolver{
 		dir: dir, downloader: downloader,
-		tracks: make(map[string]resolvedTrack),
-		locks:  make(map[string]*queryLock),
+		tracks:  make(map[string]resolvedTrack),
+		locks:   make(map[string]*queryLock),
+		byGuild: make(map[snowflake.ID]int),
 	}
+}
+
+// reserve limits work before a request can block on a lookup or download.
+func (r *songResolver) reserve(guildID snowflake.ID) (release func(), ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pending >= maxPendingRequests || r.byGuild[guildID] >= maxPendingRequestsPerGuild {
+		return nil, false
+	}
+	r.pending++
+	r.byGuild[guildID]++
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.pending--
+		r.byGuild[guildID]--
+		if r.byGuild[guildID] == 0 {
+			delete(r.byGuild, guildID)
+		}
+	}, true
 }
 
 func (r *songResolver) resolve(query string, onDownload func()) (string, string, error) {
@@ -88,6 +119,12 @@ func (r *songResolver) resolve(query string, onDownload func()) (string, string,
 		return "", "", err
 	}
 	r.mu.Lock()
+	if len(r.tracks) >= maxCachedTracks {
+		for cachedQuery := range r.tracks {
+			delete(r.tracks, cachedQuery)
+			break
+		}
+	}
 	r.tracks[key] = resolvedTrack{filename: filename, title: title}
 	r.mu.Unlock()
 	return path, title, nil

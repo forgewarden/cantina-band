@@ -78,6 +78,8 @@ Command-line flags take precedence over their corresponding environment variable
 
 The downloader is only contacted when no local track matches. Successful downloads are also remembered by request during the bot's lifetime, so repeating a URL or other request that differs from the saved filename reuses the local file. This request cache resets when the bot restarts; saved `.dca` files remain available through normal filename matching. The downloader must publish the returned `.dca` file into the same music directory visible to Cantina Band; use a shared volume when the services run in separate containers.
 
+The bot handles up to four pending song requests per server and sixteen across all servers. These limits cover local lookups and downloads before a track is added to the playback queue.
+
 The `-token` flag takes precedence over `TOKEN`, which takes precedence over `TOKEN_FILE`.
 
 ## Image Tags and Verification

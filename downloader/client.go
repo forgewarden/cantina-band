@@ -6,13 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"path"
 	"time"
 )
 
-const pollInterval = time.Second
+const (
+	pollInterval    = time.Second
+	maxResponseSize = 64 << 10
+)
 
 type Client struct {
 	baseURL      *url.URL
@@ -113,8 +117,15 @@ func (c *Client) request(ctx context.Context, method, endpoint string, body []by
 	}
 	defer httpResponse.Body.Close()
 
+	responseBody, err := io.ReadAll(io.LimitReader(httpResponse.Body, maxResponseSize+1))
+	if err != nil {
+		return response{}, httpResponse.StatusCode, fmt.Errorf("read downloader response: %w", err)
+	}
+	if len(responseBody) > maxResponseSize {
+		return response{}, httpResponse.StatusCode, errors.New("downloader response is too large")
+	}
 	var result response
-	if err := json.NewDecoder(httpResponse.Body).Decode(&result); err != nil {
+	if err := json.Unmarshal(responseBody, &result); err != nil {
 		return response{}, httpResponse.StatusCode, fmt.Errorf("invalid downloader response: %w", err)
 	}
 	return result, httpResponse.StatusCode, nil

@@ -44,7 +44,11 @@ func main() {
 		log.Fatal("error creating downloader client,", err)
 	}
 
-	bot, err := discord.NewBot(*token, *musicDir, downloaderClient, autoDisconnectDelay)
+	var trackDownloader discord.TrackDownloader
+	if downloaderClient != nil {
+		trackDownloader = downloaderClient
+	}
+	bot, err := discord.NewBot(*token, *musicDir, trackDownloader, autoDisconnectDelay)
 	if err != nil {
 		log.Fatal("error creating bot,", err)
 	}

@@ -59,6 +59,13 @@ func songRequestHandler(s *bot.Client, m *events.MessageCreate) {
 		return
 	}
 
+	release, ok := trackResolver.reserve(guildID)
+	if !ok {
+		sendMessage(s, m.ChannelID, "Too many song requests are pending. Try again shortly.")
+		return
+	}
+	defer release()
+
 	songPath, songName, err := trackResolver.resolve(songRequest, func() {
 		sendMessage(s, m.ChannelID, fmt.Sprintf("**%s** is not in the local library. Downloading it now...", songRequest))
 	})
