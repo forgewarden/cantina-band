@@ -127,7 +127,7 @@ Review the GitHub release notes, pull the new immutable version, verify it, and 
 
 Pull requests and `main` are validated by [`.github/workflows/build.yml`](.github/workflows/build.yml). It runs tests, race detection, static analysis, dependency and vulnerability checks, CodeQL, Dockerfile linting, and non-publishing builds for both supported architectures.
 
-The [release workflow](.github/workflows/release.yml) accepts only annotated stable SemVer tags whose commits are reachable from `main`. It builds each platform once, pushes by digest, scans both digests, creates the multi-platform aliases, attaches provenance, signs the manifest, and creates a GitHub release.
+The [release workflow](.github/workflows/release.yml) accepts only annotated stable SemVer tags whose commits are reachable from `main`. It builds each platform once, pushes by digest, scans both digests, stages a multi-platform manifest, then attests and signs its digest before promoting the release tags and creating a GitHub release. If promotion fails, rerun the failed jobs to reuse the same platform digests.
 
 Configure the repository before the first release:
 

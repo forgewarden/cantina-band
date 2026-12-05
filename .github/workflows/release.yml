@@ -153,19 +153,10 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish release tags
+      - name: Stage release manifest
         id: manifest
         shell: bash
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          MINOR: ${{ needs.prepare.outputs.minor }}
-          MAJOR: ${{ needs.prepare.outputs.major }}
         run: |
-          if docker buildx imagetools inspect "${IMAGE_NAME}:${VERSION}" >/dev/null 2>&1; then
-            printf 'Refusing to replace immutable release tag %s:%s\n' "$IMAGE_NAME" "$VERSION"
-            exit 1
-          fi
-
           sources=()
           for digest_file in "${RUNNER_TEMP}"/digests/*; do
             sources+=("${IMAGE_NAME}@sha256:$(basename "$digest_file")")
@@ -175,16 +166,12 @@ jobs:
             exit 1
           fi
 
-          short_sha="${GITHUB_SHA:0:12}"
+          candidate="${IMAGE_NAME}:release-candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           docker buildx imagetools create \
-            --tag "${IMAGE_NAME}:${VERSION}" \
-            --tag "${IMAGE_NAME}:${MINOR}" \
-            --tag "${IMAGE_NAME}:${MAJOR}" \
-            --tag "${IMAGE_NAME}:latest" \
-            --tag "${IMAGE_NAME}:sha-${short_sha}" \
+            --tag "$candidate" \
             "${sources[@]}"
 
-          digest="$(docker buildx imagetools inspect "${IMAGE_NAME}:${VERSION}" --format '{{.Manifest.Digest}}')"
+          digest="$(docker buildx imagetools inspect "$candidate" --format '{{.Manifest.Digest}}')"
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -198,8 +185,39 @@ jobs:
         env:
           DIGEST: ${{ steps.manifest.outputs.digest }}
         run: cosign sign --yes "${IMAGE_NAME}@${DIGEST}"
+      - name: Promote verified release tags
+        shell: bash
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MINOR: ${{ needs.prepare.outputs.minor }}
+          MAJOR: ${{ needs.prepare.outputs.major }}
+        run: |
+          version_ref="${IMAGE_NAME}:${VERSION}"
+          if existing="$(docker buildx imagetools inspect "$version_ref" --format '{{.Manifest.Digest}}' 2>&1)"; then
+            if [[ "$existing" != "$DIGEST" ]]; then
+              printf 'Refusing to replace immutable release tag %s (%s)\n' "$version_ref" "$existing"
+              exit 1
+            fi
+          elif [[ "$existing" == *"not found"* || "$existing" == *"manifest unknown"* ]]; then
+            docker buildx imagetools create --tag "$version_ref" "${IMAGE_NAME}@${DIGEST}"
+          else
+            printf 'Could not inspect %s: %s\n' "$version_ref" "$existing" >&2
+            exit 1
+          fi
+
+          short_sha="${GITHUB_SHA:0:12}"
+          docker buildx imagetools create \
+            --tag "${IMAGE_NAME}:${MINOR}" \
+            --tag "${IMAGE_NAME}:${MAJOR}" \
+            --tag "${IMAGE_NAME}:latest" \
+            --tag "${IMAGE_NAME}:sha-${short_sha}" \
+            "${IMAGE_NAME}@${DIGEST}"
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          fi
