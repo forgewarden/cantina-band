@@ -1,9 +1,13 @@
 package discord
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"slices"
 	"sync"
 	"time"
 
@@ -13,7 +17,18 @@ import (
 )
 
 const (
-	MaxQueueSize = 10
+	MaxQueueSize        = 10
+	voiceJoinTimeout    = 35 * time.Second
+	voiceControlTimeout = 5 * time.Second
+	frameDuration       = 20 * time.Millisecond
+	maxTrackFrames      = int(2 * time.Hour / frameDuration)
+)
+
+var (
+	errWrongVoiceChannel = errors.New("you need to be in the bot's voice channel")
+	errVoiceUnavailable  = errors.New("bot is not currently in a voice channel")
+	errNoPlayback        = errors.New("no song is currently playing")
+	errQueueFull         = fmt.Errorf("queue is full (max %d songs)", MaxQueueSize)
 )
 
 type SongRequest struct {
@@ -21,433 +36,332 @@ type SongRequest struct {
 	SongName         string
 	RequestedBy      snowflake.ID
 	ChannelID        snowflake.ID
-	MessageChannelID snowflake.ID // Channel to send messages to
+	MessageChannelID snowflake.ID
 }
 
-type GuildVoiceState struct {
-	vc                  voice.Conn
-	isPlaying           bool
-	stopChan            chan struct{}
-	skipChan            chan struct{}
-	queue               []SongRequest
-	queueMutex          sync.Mutex
-	admissionMutex      sync.Mutex
-	currentSong         *SongRequest
-	lastActivity        time.Time
-	autoDisconnectTimer *time.Timer
-	timerMutex          sync.Mutex
+type playback struct {
+	song   SongRequest
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func newPlayback(song SongRequest) *playback {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &playback{song: song, ctx: ctx, cancel: cancel}
+}
+
+type guildVoiceState struct {
+	mu        sync.Mutex
+	conn      voice.Conn
+	current   *playback
+	queue     []SongRequest
+	idleTimer *time.Timer
+	retired   bool
 }
 
 type VoiceManager struct {
-	guilds              map[snowflake.ID]*GuildVoiceState
-	mu                  sync.RWMutex
+	mu                  sync.Mutex
+	guilds              map[snowflake.ID]*guildVoiceState
 	autoDisconnectDelay time.Duration
 }
 
-// NewVoiceManager creates a new voice manager instance
 func NewVoiceManager(autoDisconnectDelay time.Duration) *VoiceManager {
 	return &VoiceManager{
-		guilds:              make(map[snowflake.ID]*GuildVoiceState),
+		guilds:              make(map[snowflake.ID]*guildVoiceState),
 		autoDisconnectDelay: autoDisconnectDelay,
 	}
 }
 
-// GetOrCreateGuildState gets or creates a guild voice state
-func (vm *VoiceManager) GetOrCreateGuildState(guildID snowflake.ID) *GuildVoiceState {
+// lockGuild returns a locked, live state. Never wait for a guild while holding
+// the map lock: joins and disconnects must not block unrelated guilds.
+func (vm *VoiceManager) lockGuild(guildID snowflake.ID, create bool) *guildVoiceState {
+	for {
+		vm.mu.Lock()
+		state := vm.guilds[guildID]
+		if state == nil && create {
+			state = &guildVoiceState{}
+			vm.guilds[guildID] = state
+		}
+		vm.mu.Unlock()
+		if state == nil {
+			return nil
+		}
+		state.mu.Lock()
+		if !state.retired {
+			return state
+		}
+		state.mu.Unlock()
+	}
+}
+
+func (state *guildVoiceState) stopIdleTimer() {
+	if state.idleTimer != nil {
+		state.idleTimer.Stop()
+		state.idleTimer = nil
+	}
+}
+
+func (vm *VoiceManager) retire(guildID snowflake.ID, state *guildVoiceState) {
+	state.stopIdleTimer()
+	if state.conn != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), voiceControlTimeout)
+		defer cancel()
+		state.conn.Close(ctx)
+	}
+	state.retired = true
 	vm.mu.Lock()
-	defer vm.mu.Unlock()
-
-	if state, exists := vm.guilds[guildID]; exists {
-		return state
-	}
-
-	state := &GuildVoiceState{
-		queue:        make([]SongRequest, 0),
-		lastActivity: time.Now(),
-	}
-	vm.guilds[guildID] = state
-	return state
+	delete(vm.guilds, guildID)
+	vm.mu.Unlock()
 }
 
-// GetGuildState gets guild state without creating
-func (vm *VoiceManager) GetGuildState(guildID snowflake.ID) (*GuildVoiceState, bool) {
-	vm.mu.RLock()
-	defer vm.mu.RUnlock()
-	state, exists := vm.guilds[guildID]
-	return state, exists
+func (vm *VoiceManager) startIdleTimer(client *bot.Client, guildID snowflake.ID, state *guildVoiceState, messageChannelID snowflake.ID) {
+	state.stopIdleTimer()
+	var timer *time.Timer
+	timer = time.AfterFunc(vm.autoDisconnectDelay, func() {
+		state.mu.Lock()
+		if state.retired || state.current != nil || state.idleTimer != timer {
+			state.mu.Unlock()
+			return
+		}
+		vm.retire(guildID, state)
+		state.mu.Unlock()
+		if client != nil && messageChannelID != 0 {
+			sendMessage(client, messageChannelID, "Disconnected from voice channel.")
+		}
+	})
+	state.idleTimer = timer
 }
 
-// JoinChannel joins a voice channel
-func (vm *VoiceManager) JoinChannel(client *bot.Client, guildID, channelID snowflake.ID) error {
-	state := vm.GetOrCreateGuildState(guildID)
-
-	// If already connected to the same channel, reuse connection
-	if state.vc != nil {
-		return nil
+func (state *guildVoiceState) authorize(channelID snowflake.ID) error {
+	if state.conn == nil {
+		return errVoiceUnavailable
 	}
-
-	ctx := context.Background()
-	vc := client.VoiceManager.CreateConn(guildID)
-	err := vc.Open(ctx, channelID, false, true)
-	if err != nil {
-		return fmt.Errorf("failed to join voice channel: %w", err)
+	connected := state.conn.ChannelID()
+	if connected == nil {
+		return errVoiceUnavailable
 	}
-
-	state.vc = vc
-	state.lastActivity = time.Now()
-	vm.CancelAutoDisconnectTimer(guildID)
-
+	if *connected != channelID {
+		return errWrongVoiceChannel
+	}
 	return nil
 }
 
-// QueueSong adds a song to the queue
-func (vm *VoiceManager) QueueSong(guildID snowflake.ID, song SongRequest) (int, error) {
-	state := vm.GetOrCreateGuildState(guildID)
-
-	state.queueMutex.Lock()
-	defer state.queueMutex.Unlock()
-
-	if len(state.queue) >= MaxQueueSize {
-		return -1, fmt.Errorf("queue is full (max %d songs)", MaxQueueSize)
+func (state *guildVoiceState) canSubmit(channelID snowflake.ID) error {
+	if state.current != nil && state.current.song.ChannelID != channelID {
+		return errWrongVoiceChannel
 	}
-
-	state.queue = append(state.queue, song)
-	return len(state.queue), nil
-}
-
-// GetNextSong gets and removes the next song from queue
-func (vm *VoiceManager) GetNextSong(guildID snowflake.ID) (SongRequest, bool) {
-	state, exists := vm.GetGuildState(guildID)
-	if !exists {
-		return SongRequest{}, false
-	}
-
-	state.queueMutex.Lock()
-	defer state.queueMutex.Unlock()
-
-	if len(state.queue) == 0 {
-		return SongRequest{}, false
-	}
-
-	song := state.queue[0]
-	state.queue = state.queue[1:]
-	return song, true
-}
-
-// GetQueue returns a copy of the current queue
-func (vm *VoiceManager) GetQueue(guildID snowflake.ID) []SongRequest {
-	state, exists := vm.GetGuildState(guildID)
-	if !exists {
-		return []SongRequest{}
-	}
-
-	state.queueMutex.Lock()
-	defer state.queueMutex.Unlock()
-
-	queue := make([]SongRequest, len(state.queue))
-	copy(queue, state.queue)
-	return queue
-}
-
-// ClearQueue clears the queue for a guild
-func (vm *VoiceManager) ClearQueue(guildID snowflake.ID) int {
-	state, exists := vm.GetGuildState(guildID)
-	if !exists {
-		return 0
-	}
-
-	state.queueMutex.Lock()
-	defer state.queueMutex.Unlock()
-
-	count := len(state.queue)
-	state.queue = []SongRequest{}
-	return count
-}
-
-// SubmitSong atomically decides whether to start a song or append it to the guild queue.
-func (vm *VoiceManager) SubmitSong(client *bot.Client, guildID snowflake.ID, song SongRequest) (int, bool, error) {
-	state := vm.GetOrCreateGuildState(guildID)
-	state.admissionMutex.Lock()
-	defer state.admissionMutex.Unlock()
-
-	if state.isPlaying {
-		position, err := vm.QueueSong(guildID, song)
-		return position, false, err
-	}
-	if err := vm.PlaySong(client, guildID, song); err != nil {
-		return 0, false, err
-	}
-	return 0, true, nil
-}
-
-// PlaySong starts playing a song
-func (vm *VoiceManager) PlaySong(client *bot.Client, guildID snowflake.ID, song SongRequest) error {
-	state := vm.GetOrCreateGuildState(guildID)
-
-	// Cancel any disconnect timer
-	vm.CancelAutoDisconnectTimer(guildID)
-
-	// Join channel if not connected
-	if state.vc == nil {
-		err := vm.JoinChannel(client, guildID, song.ChannelID)
-		if err != nil {
+	if state.conn != nil {
+		if err := state.authorize(channelID); err != nil && (err != errVoiceUnavailable || state.current != nil) {
 			return err
 		}
 	}
-
-	// Set up channels for control
-	state.stopChan = make(chan struct{})
-	state.skipChan = make(chan struct{})
-	state.isPlaying = true
-	state.currentSong = &song
-	state.lastActivity = time.Now()
-
-	// Start playback in goroutine
-	go vm.playbackWorker(client, guildID, state, song)
-
+	if len(state.queue) >= MaxQueueSize {
+		return errQueueFull
+	}
 	return nil
 }
 
-// playbackWorker handles the actual audio streaming
-func (vm *VoiceManager) playbackWorker(client *bot.Client, guildID snowflake.ID, state *GuildVoiceState, song SongRequest) {
-	defer func() {
-		state.admissionMutex.Lock()
-		defer state.admissionMutex.Unlock()
+func (vm *VoiceManager) CanSubmit(guildID, channelID snowflake.ID) error {
+	state := vm.lockGuild(guildID, false)
+	if state == nil {
+		return nil
+	}
+	defer state.mu.Unlock()
+	return state.canSubmit(channelID)
+}
 
-		state.isPlaying = false
-		state.currentSong = nil
-
-		// Process queue or start disconnect timer
-		if nextSong, hasNext := vm.GetNextSong(guildID); hasNext {
-			// Send message about next song
-			if song.MessageChannelID != 0 {
-				sendMessage(client, song.MessageChannelID,
-					fmt.Sprintf("Now playing: **%s**", nextSong.SongName))
-			}
-
-			// Play next song
-			err := vm.PlaySong(client, guildID, nextSong)
-			if err != nil {
-				log.Printf("Error playing next song: %v", err)
-				if song.MessageChannelID != 0 {
-					sendMessage(client, song.MessageChannelID,
-						fmt.Sprintf("Error playing next song: %v", err))
-				}
-			}
-		} else {
-			// No more songs, start disconnect timer
-			vm.StartAutoDisconnectTimer(client, guildID, song.MessageChannelID)
+func (vm *VoiceManager) SubmitSong(client *bot.Client, guildID snowflake.ID, song SongRequest) (int, bool, error) {
+	state := vm.lockGuild(guildID, true)
+	defer state.mu.Unlock()
+	if memberVoiceChannel(client, guildID, song.RequestedBy) != song.ChannelID {
+		if state.conn == nil {
+			vm.retire(guildID, state)
 		}
-	}()
+		return 0, false, errWrongVoiceChannel
+	}
+	if err := state.canSubmit(song.ChannelID); err != nil {
+		return 0, false, err
+	}
+	if state.current != nil {
+		state.queue = append(state.queue, song)
+		return len(state.queue), false, nil
+	}
 
-	// Load the song
-	audioBuffer, err := loadSong(song.FilePath)
+	state.stopIdleTimer()
+	if state.conn == nil || state.conn.ChannelID() == nil {
+		state.conn = client.VoiceManager.CreateConn(guildID)
+		ctx, cancel := context.WithTimeout(context.Background(), voiceJoinTimeout)
+		defer cancel()
+		if err := state.conn.Open(ctx, song.ChannelID, false, true); err != nil {
+			vm.retire(guildID, state)
+			return 0, false, fmt.Errorf("failed to join voice channel: %w", err)
+		}
+	}
+	if err := state.authorize(song.ChannelID); err != nil {
+		vm.startIdleTimer(client, guildID, state, 0)
+		return 0, false, err
+	}
+	if memberVoiceChannel(client, guildID, song.RequestedBy) != song.ChannelID {
+		vm.startIdleTimer(client, guildID, state, 0)
+		return 0, false, errWrongVoiceChannel
+	}
+
+	state.current = newPlayback(song)
+	go vm.playQueue(client, guildID, state, state.conn, state.current)
+	return 0, true, nil
+}
+
+func (vm *VoiceManager) playQueue(client *bot.Client, guildID snowflake.ID, state *guildVoiceState, conn voice.Conn, current *playback) {
+	for {
+		if err := streamTrack(current.ctx, conn, current.song); err != nil && current.ctx.Err() == nil {
+			log.Printf("error playing %q: %v", current.song.SongName, err)
+			if current.song.MessageChannelID != 0 {
+				sendMessage(client, current.song.MessageChannelID, fmt.Sprintf("Could not play **%s**.", current.song.SongName))
+			}
+		}
+		current.cancel()
+
+		state.mu.Lock()
+		state.current = nil
+		if len(state.queue) == 0 || state.authorize(state.queue[0].ChannelID) != nil {
+			state.queue = nil
+			messageChannelID := current.song.MessageChannelID
+			vm.startIdleTimer(client, guildID, state, messageChannelID)
+			state.mu.Unlock()
+			if messageChannelID != 0 {
+				sendMessage(client, messageChannelID, fmt.Sprintf("No more songs in queue. Will disconnect in %s if no new songs are added.", vm.autoDisconnectDelay))
+			}
+			return
+		}
+
+		current = newPlayback(state.queue[0])
+		state.queue[0] = SongRequest{}
+		state.queue = state.queue[1:]
+		state.current = current
+		state.mu.Unlock()
+		if current.song.MessageChannelID != 0 {
+			sendMessage(client, current.song.MessageChannelID, fmt.Sprintf("Now playing: **%s**", current.song.SongName))
+		}
+	}
+}
+
+func streamTrack(ctx context.Context, conn voice.Conn, song SongRequest) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	file, err := openTrack(song.FilePath)
 	if err != nil {
-		log.Printf("Error loading song %s: %v", song.SongName, err)
-		if song.MessageChannelID != 0 {
-			sendMessage(client, song.MessageChannelID,
-				fmt.Sprintf("Failed to load **%s**: %v", song.SongName, err))
-		}
-		return
+		return err
 	}
+	defer file.Close()
 
-	// Small delay before starting
-	time.Sleep(250 * time.Millisecond)
-
-	// Start speaking
-	if err := state.vc.SetSpeaking(context.Background(), voice.SpeakingFlagMicrophone); err != nil {
-		log.Printf("Error setting speaking state: %v", err)
+	speakingCtx, cancel := context.WithTimeout(ctx, voiceControlTimeout)
+	err = conn.SetSpeaking(speakingCtx, voice.SpeakingFlagMicrophone)
+	cancel()
+	if err != nil {
+		return err
 	}
 	defer func() {
-		if err := state.vc.SetSpeaking(context.Background(), voice.SpeakingFlagNone); err != nil {
-			log.Printf("Error clearing speaking state: %v", err)
+		ctx, cancel := context.WithTimeout(context.Background(), voiceControlTimeout)
+		defer cancel()
+		if err := conn.SetSpeaking(ctx, voice.SpeakingFlagNone); err != nil {
+			log.Printf("error clearing speaking state: %v", err)
 		}
 	}()
 
-	// Stream audio with interrupt checking
-	interrupted := vm.streamAudioInterruptible(state.vc, audioBuffer, state.stopChan, state.skipChan)
-
-	if interrupted {
-		log.Printf("Playback interrupted for guild %s", guildID)
+	warmup := time.NewTimer(250 * time.Millisecond)
+	defer warmup.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-warmup.C:
 	}
 
-	// Small delay after stopping
-	time.Sleep(250 * time.Millisecond)
-}
+	ticker := time.NewTicker(frameDuration)
+	defer ticker.Stop()
+	reader := bufio.NewReader(file)
+	var frame [maxOpusFrameBytes]byte
+	var size int
+	for frameCount := 0; ctx.Err() == nil; frameCount++ {
+		n, err := readOpusFrame(reader, frame[:])
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		size += 2 + n
+		if frameCount >= maxTrackFrames || size > maxTrackBytes {
+			return errors.New("track exceeds playback limits")
+		}
 
-// streamAudioInterruptible streams audio with ability to interrupt
-func (vm *VoiceManager) streamAudioInterruptible(vc voice.Conn,
-	audioBuffer [][]byte, stopChan, skipChan chan struct{}) bool {
-
-	// Create a ticker for precise 20ms frame timing
-	// Each Opus frame represents 20ms of audio at 48kHz
-	frameTicker := time.NewTicker(20 * time.Millisecond)
-	defer frameTicker.Stop()
-
-	for _, buff := range audioBuffer {
 		select {
-		case <-stopChan:
-			// Stop was requested - clear everything
-			return true
-		case <-skipChan:
-			// Skip was requested - move to next
-			return true
-		case <-frameTicker.C:
-			if _, err := vc.UDP().Write(buff); err != nil {
-				log.Printf("Error sending audio frame: %v", err)
-				return true
-			}
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+		if channelID := conn.ChannelID(); channelID == nil || *channelID != song.ChannelID {
+			return errWrongVoiceChannel
+		}
+		if _, err := conn.UDP().Write(frame[:n]); err != nil {
+			return fmt.Errorf("send audio frame: %w", err)
 		}
 	}
-
-	return false // Completed normally
+	return ctx.Err()
 }
 
-// StopPlayback stops current playback and clears queue
-func (vm *VoiceManager) StopPlayback(guildID snowflake.ID) error {
-	state, exists := vm.GetGuildState(guildID)
-	if !exists {
-		return fmt.Errorf("not connected to any voice channel")
+func (vm *VoiceManager) StopPlayback(client *bot.Client, guildID, userID snowflake.ID) (int, error) {
+	state := vm.lockGuild(guildID, false)
+	if state == nil {
+		return 0, errVoiceUnavailable
+	}
+	defer state.mu.Unlock()
+	if err := state.authorize(memberVoiceChannel(client, guildID, userID)); err != nil {
+		return 0, err
 	}
 
-	state.admissionMutex.Lock()
-	defer state.admissionMutex.Unlock()
-
-	// Clear the queue
-	vm.ClearQueue(guildID)
-
-	// Signal stop if playing
-	if state.isPlaying && state.stopChan != nil {
-		close(state.stopChan)
-		state.isPlaying = false
+	count := len(state.queue)
+	state.queue = nil
+	if state.current == nil {
+		vm.startIdleTimer(client, guildID, state, 0)
+	} else {
+		state.current.cancel()
 	}
+	return count, nil
+}
 
-	// Start disconnect timer
-	vm.StartAutoDisconnectTimer(nil, guildID, 0)
-
+func (vm *VoiceManager) SkipSong(client *bot.Client, guildID, userID snowflake.ID) error {
+	state := vm.lockGuild(guildID, false)
+	if state == nil {
+		return errNoPlayback
+	}
+	defer state.mu.Unlock()
+	if err := state.authorize(memberVoiceChannel(client, guildID, userID)); err != nil {
+		return err
+	}
+	if state.current == nil {
+		return errNoPlayback
+	}
+	state.current.cancel()
 	return nil
 }
 
-// SkipSong skips the current song
-func (vm *VoiceManager) SkipSong(guildID snowflake.ID) error {
-	state, exists := vm.GetGuildState(guildID)
-	if !exists {
-		return fmt.Errorf("not connected to any voice channel")
+func (vm *VoiceManager) QueueSnapshot(client *bot.Client, guildID, userID snowflake.ID) (current *SongRequest, queue []SongRequest, err error) {
+	state := vm.lockGuild(guildID, false)
+	if state == nil {
+		return nil, nil, nil
 	}
-
-	state.admissionMutex.Lock()
-	defer state.admissionMutex.Unlock()
-
-	if !state.isPlaying {
-		return fmt.Errorf("no song is currently playing")
+	defer state.mu.Unlock()
+	channelID := memberVoiceChannel(client, guildID, userID)
+	if err := state.authorize(channelID); err != nil {
+		if err == errVoiceUnavailable {
+			return nil, nil, nil
+		}
+		return nil, nil, err
 	}
-
-	// Signal skip if playing
-	if state.skipChan != nil {
-		close(state.skipChan)
+	if state.current != nil && state.current.song.ChannelID == channelID {
+		song := state.current.song
+		return &song, slices.Clone(state.queue), nil
 	}
-
-	return nil
-}
-
-// StartAutoDisconnectTimer starts the auto-disconnect timer
-func (vm *VoiceManager) StartAutoDisconnectTimer(client *bot.Client, guildID snowflake.ID, messageChannelID snowflake.ID) {
-	state, exists := vm.GetGuildState(guildID)
-	if !exists {
-		return
-	}
-
-	state.timerMutex.Lock()
-	defer state.timerMutex.Unlock()
-
-	// Cancel existing timer
-	if state.autoDisconnectTimer != nil {
-		state.autoDisconnectTimer.Stop()
-	}
-
-	// Send notification if channel provided
-	if messageChannelID != 0 && client != nil {
-		sendMessage(client, messageChannelID,
-			fmt.Sprintf("No more songs in queue. Will disconnect in %s if no new songs are added.", vm.autoDisconnectDelay))
-	}
-
-	// Start new timer
-	state.autoDisconnectTimer = time.AfterFunc(vm.autoDisconnectDelay, func() {
-		vm.Disconnect(client, guildID, messageChannelID)
-	})
-}
-
-// CancelAutoDisconnectTimer cancels the auto-disconnect timer
-func (vm *VoiceManager) CancelAutoDisconnectTimer(guildID snowflake.ID) {
-	state, exists := vm.GetGuildState(guildID)
-	if !exists {
-		return
-	}
-
-	state.timerMutex.Lock()
-	defer state.timerMutex.Unlock()
-
-	if state.autoDisconnectTimer != nil {
-		state.autoDisconnectTimer.Stop()
-		state.autoDisconnectTimer = nil
-	}
-}
-
-// Disconnect disconnects from voice and cleans up
-func (vm *VoiceManager) Disconnect(client *bot.Client, guildID snowflake.ID, messageChannelID snowflake.ID) {
-	vm.mu.Lock()
-	defer vm.mu.Unlock()
-
-	state, exists := vm.guilds[guildID]
-	if !exists {
-		return
-	}
-
-	// Cancel any timers
-	if state.autoDisconnectTimer != nil {
-		state.autoDisconnectTimer.Stop()
-	}
-
-	// Disconnect from voice
-	if state.vc != nil {
-		ctx := context.Background()
-		state.vc.Close(ctx)
-		state.vc = nil
-	}
-
-	// Clear queue
-	state.queue = []SongRequest{}
-
-	// Remove from map
-	delete(vm.guilds, guildID)
-
-	// Send disconnection message if channel provided
-	if messageChannelID != 0 && client != nil {
-		sendMessage(client, messageChannelID, "Disconnected from voice channel.")
-	}
-}
-
-// GetCurrentSong returns the currently playing song
-func (vm *VoiceManager) GetCurrentSong(guildID snowflake.ID) (*SongRequest, bool) {
-	state, exists := vm.GetGuildState(guildID)
-	if !exists {
-		return nil, false
-	}
-	state.admissionMutex.Lock()
-	defer state.admissionMutex.Unlock()
-	if state.currentSong == nil {
-		return nil, false
-	}
-	return state.currentSong, true
-}
-
-// IsPlaying checks if a guild is currently playing
-func (vm *VoiceManager) IsPlaying(guildID snowflake.ID) bool {
-	state, exists := vm.GetGuildState(guildID)
-	if !exists {
-		return false
-	}
-	state.admissionMutex.Lock()
-	defer state.admissionMutex.Unlock()
-	return state.isPlaying
+	return nil, nil, nil
 }
