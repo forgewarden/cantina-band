@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +14,11 @@ import (
 )
 
 var ErrSongNotFound = errors.New("song not found")
+
+const (
+	maxOpusFrameBytes = 4096
+	maxTrackBytes     = 256 << 20
+)
 
 func fuzzyFindSong(musicDir string, songName string) (string, string, error) {
 	fileMap := map[string]string{}
@@ -29,7 +33,7 @@ func fuzzyFindSong(musicDir string, songName string) (string, string, error) {
 	// Look for .dca files only
 	for _, file := range files {
 		fileName := file.Name()
-		if !file.IsDir() && strings.HasSuffix(fileName, ".dca") {
+		if file.Type().IsRegular() && strings.HasSuffix(fileName, ".dca") {
 			fileKey := strings.TrimSuffix(fileName, ".dca")
 			fileMap[fileKey] = fileName
 		}
@@ -76,40 +80,37 @@ func downloadedSong(libraryDir, filename, title string) (string, string, error) 
 	return filePath, title, nil
 }
 
-func loadSong(song string) ([][]byte, error) {
-	file, err := os.Open(song)
+func openTrack(path string) (*os.File, error) {
+	file, err := openLibraryFile(filepath.Dir(path), filepath.Base(path))
 	if err != nil {
-		log.Println("Error opening dca file :", err)
 		return nil, err
 	}
-	defer file.Close()
-
-	var opuslen uint16
-	buffer := make([][]byte, 0)
-
-	for {
-		err = binary.Read(file, binary.LittleEndian, &opuslen)
-
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			return buffer, nil
-		}
-
-		if err != nil {
-			log.Println("Error reading from dca file :", err)
-			return nil, err
-		}
-		if opuslen == 0 || opuslen > 4096 {
-			return nil, fmt.Errorf("invalid Opus frame length %d", opuslen)
-		}
-
-		InBuf := make([]byte, opuslen)
-		err = binary.Read(file, binary.LittleEndian, &InBuf)
-
-		if err != nil {
-			log.Println("Error reading from dca file :", err)
-			return nil, err
-		}
-
-		buffer = append(buffer, InBuf)
+	info, err := file.Stat()
+	switch {
+	case err != nil:
+	case !info.Mode().IsRegular():
+		err = errors.New("track is not a regular file")
+	case info.Size() > maxTrackBytes:
+		err = errors.New("track file is too large")
+	default:
+		return file, nil
 	}
+	file.Close()
+	return nil, err
+}
+
+func readOpusFrame(reader io.Reader, frame []byte) (int, error) {
+	var size [2]byte
+	if _, err := io.ReadFull(reader, size[:]); err != nil {
+		return 0, err
+	}
+	length := int(binary.LittleEndian.Uint16(size[:]))
+	if length == 0 || length > len(frame) {
+		return 0, fmt.Errorf("invalid Opus frame length %d", length)
+	}
+	n, err := io.ReadFull(reader, frame[:length])
+	if err != nil {
+		return 0, fmt.Errorf("read Opus frame: %w", err)
+	}
+	return n, nil
 }

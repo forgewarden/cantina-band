@@ -140,7 +140,7 @@ Configure the repository before the first release:
 
 ## Commands
 
-The user running `!play` must be connected to a voice channel.
+The user running `!play` must be connected to a voice channel. While the bot is connected, users must be in the same voice channel to play, control, or view its queue.
 
 | Command | Description |
 | --- | --- |
@@ -156,7 +156,7 @@ Gateway reconnects are limited to at most 10 attempts per hour, with at least on
 
 ## Prepare Music
 
-Only `.dca` files directly inside the music directory are indexed; subdirectories are not scanned. File names, without the `.dca` extension, are used as song names.
+Only regular `.dca` files directly inside the music directory are indexed; subdirectories and symlinks are excluded. File names, without the `.dca` extension, are used as song names. Tracks are streamed from disk and limited to 256 MiB and two hours of audio.
 
 Install [FFmpeg](https://ffmpeg.org/) and the [DCA encoder](https://github.com/bwmarrin/dca), then convert a track:
 

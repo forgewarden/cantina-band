@@ -1,13 +1,16 @@
 package discord
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/disgo/bot"
 	discordapi "github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 )
 
@@ -49,13 +52,13 @@ func songRequestHandler(s *bot.Client, m *events.MessageCreate) {
 	log.Println("user requested song:", songRequest)
 
 	guildID := *m.GuildID
-	voiceState, ok := s.Caches.VoiceState(guildID, m.Message.Author.ID)
-	if !ok || voiceState.ChannelID == nil {
+	channelID := memberVoiceChannel(s, guildID, m.Message.Author.ID)
+	if channelID == 0 {
 		sendMessage(s, m.ChannelID, "You need to be in a voice channel to play music!")
 		return
 	}
-	if voiceManager.IsPlaying(guildID) && len(voiceManager.GetQueue(guildID)) >= MaxQueueSize {
-		sendMessage(s, m.ChannelID, fmt.Sprintf("Queue is full (max %d songs)", MaxQueueSize))
+	if err := voiceManager.CanSubmit(guildID, channelID); err != nil {
+		sendMessage(s, m.ChannelID, err.Error())
 		return
 	}
 
@@ -73,7 +76,7 @@ func songRequestHandler(s *bot.Client, m *events.MessageCreate) {
 		FilePath:         songPath,
 		SongName:         songName,
 		RequestedBy:      m.Message.Author.ID,
-		ChannelID:        *voiceState.ChannelID,
+		ChannelID:        channelID,
 		MessageChannelID: m.ChannelID,
 	}
 
@@ -91,60 +94,38 @@ func songRequestHandler(s *bot.Client, m *events.MessageCreate) {
 }
 
 func stopRequestHandler(s *bot.Client, m *events.MessageCreate) {
-	guildID := *m.GuildID
-	state, exists := voiceManager.GetGuildState(guildID)
-
-	if !exists || state.vc == nil {
-		sendMessage(s, m.ChannelID, "Bot is not currently in a voice channel!")
+	queueCount, err := voiceManager.StopPlayback(s, *m.GuildID, m.Message.Author.ID)
+	if err != nil {
+		sendMessage(s, m.ChannelID, err.Error())
 		return
 	}
-
-	// Get queue count before clearing
-	queueCount := len(voiceManager.GetQueue(guildID))
-
 	if queueCount > 0 {
 		sendMessage(s, m.ChannelID,
 			fmt.Sprintf("Stopping music and clearing %d queued song(s)...", queueCount))
 	} else {
 		sendMessage(s, m.ChannelID, "Stopping music...")
 	}
-
-	err := voiceManager.StopPlayback(guildID)
-	if err != nil {
-		log.Println("error stopping playback:", err)
-		sendMessage(s, m.ChannelID, fmt.Sprintf("Error stopping playback: %v", err))
-	}
 }
 
 func skipRequestHandler(s *bot.Client, m *events.MessageCreate) {
-	guildID := *m.GuildID
-	if !voiceManager.IsPlaying(guildID) {
-		sendMessage(s, m.ChannelID, "No song is currently playing!")
+	if err := voiceManager.SkipSong(s, *m.GuildID, m.Message.Author.ID); err != nil {
+		sendMessage(s, m.ChannelID, err.Error())
 		return
 	}
-
-	queue := voiceManager.GetQueue(guildID)
-	if len(queue) == 0 {
-		sendMessage(s, m.ChannelID, "Skipping current song (no more songs in queue)")
-	} else {
-		sendMessage(s, m.ChannelID,
-			fmt.Sprintf("Skipping to next song: **%s**", queue[0].SongName))
-	}
-
-	err := voiceManager.SkipSong(guildID)
-	if err != nil {
-		log.Println("error skipping song:", err)
-		sendMessage(s, m.ChannelID, fmt.Sprintf("Error skipping song: %v", err))
-	}
+	sendMessage(s, m.ChannelID, "Skipping current song.")
 }
 
 func queueRequestHandler(s *bot.Client, m *events.MessageCreate) {
 	guildID := *m.GuildID
-	queue := voiceManager.GetQueue(guildID)
+	current, queue, err := voiceManager.QueueSnapshot(s, guildID, m.Message.Author.ID)
+	if err != nil {
+		sendMessage(s, m.ChannelID, err.Error())
+		return
+	}
 
 	if len(queue) == 0 {
 		// Check if currently playing
-		if current, playing := voiceManager.GetCurrentSong(guildID); playing {
+		if current != nil {
 			sendMessage(s, m.ChannelID,
 				fmt.Sprintf("Currently playing: **%s**\nQueue is empty.", current.SongName))
 		} else {
@@ -157,7 +138,7 @@ func queueRequestHandler(s *bot.Client, m *events.MessageCreate) {
 	var message strings.Builder
 
 	// Show current song if playing
-	if current, playing := voiceManager.GetCurrentSong(guildID); playing {
+	if current != nil {
 		message.WriteString(fmt.Sprintf("**Now Playing:** %s\n\n", current.SongName))
 	}
 
@@ -174,14 +155,17 @@ func queueRequestHandler(s *bot.Client, m *events.MessageCreate) {
 
 func nowPlayingHandler(s *bot.Client, m *events.MessageCreate) {
 	guildID := *m.GuildID
-	current, playing := voiceManager.GetCurrentSong(guildID)
-
-	if !playing {
+	current, queue, err := voiceManager.QueueSnapshot(s, guildID, m.Message.Author.ID)
+	if err != nil {
+		sendMessage(s, m.ChannelID, err.Error())
+		return
+	}
+	if current == nil {
 		sendMessage(s, m.ChannelID, "No song is currently playing.")
 		return
 	}
 
-	queueCount := len(voiceManager.GetQueue(guildID))
+	queueCount := len(queue)
 	if queueCount > 0 {
 		sendMessage(s, m.ChannelID,
 			fmt.Sprintf("**Now Playing:** %s\n(%d song(s) in queue)",
@@ -192,8 +176,23 @@ func nowPlayingHandler(s *bot.Client, m *events.MessageCreate) {
 	}
 }
 
+func memberVoiceChannel(client *bot.Client, guildID, userID snowflake.ID) snowflake.ID {
+	state, ok := client.Caches.VoiceState(guildID, userID)
+	if !ok || state.ChannelID == nil {
+		return 0
+	}
+	return *state.ChannelID
+}
+
 func sendMessage(client *bot.Client, channelID snowflake.ID, content string) {
-	if _, err := client.Rest.CreateMessage(channelID, discordapi.NewMessageCreate().WithContent(content)); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	message := discordapi.NewMessageCreate().WithContent(content).WithAllowedMentions(&discordapi.AllowedMentions{
+		Parse: []discordapi.AllowedMentionType{},
+		Roles: []snowflake.ID{},
+		Users: []snowflake.ID{},
+	})
+	if _, err := client.Rest.CreateMessage(channelID, message, rest.WithCtx(ctx)); err != nil {
 		log.Printf("error sending Discord message: %v", err)
 	}
 }
