@@ -21,9 +21,8 @@ import (
 	"github.com/thomas-vilte/dave-go/session"
 )
 
-var musicDir string
 var voiceManager *VoiceManager
-var downloaderClient TrackDownloader
+var trackResolver *songResolver
 
 const (
 	gatewayAttemptTimeout = 20 * time.Second
@@ -86,9 +85,8 @@ type TrackDownloader interface {
 }
 
 func NewBot(token string, dir string, downloader TrackDownloader, autoDisconnectDelay time.Duration) (*Bot, error) {
-	musicDir = dir
 	voiceManager = NewVoiceManager(autoDisconnectDelay)
-	downloaderClient = downloader
+	trackResolver = newSongResolver(dir, downloader)
 
 	closed := make(chan gatewayClose, 1)
 	dialer := *websocket.DefaultDialer
