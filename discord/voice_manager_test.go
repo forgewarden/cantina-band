@@ -1,7 +1,11 @@
 package discord
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -38,6 +42,97 @@ type testVoiceConn struct {
 }
 
 func (c testVoiceConn) ChannelID() *snowflake.ID { return &c.channelID }
+
+type recoveryConn struct {
+	testVoiceConn
+	closed   bool
+	speakErr error
+	udp      recoveryUDP
+}
+
+func (c *recoveryConn) Close(context.Context) { c.closed = true }
+func (c *recoveryConn) Open(_ context.Context, id snowflake.ID, _, _ bool) error {
+	c.channelID = id
+	return nil
+}
+func (c *recoveryConn) SetSpeaking(context.Context, voice.SpeakingFlags) error { return c.speakErr }
+func (c *recoveryConn) UDP() voice.UDPConn                                     { return &c.udp }
+
+type recoveryUDP struct {
+	voice.UDPConn
+	frames     []byte
+	failSecond bool
+}
+
+func (u *recoveryUDP) Write(p []byte) (int, error) {
+	if u.failSecond && len(u.frames) == 1 {
+		return 0, errors.New("closed network connection")
+	}
+	u.frames = append(u.frames, p...)
+	return len(p), nil
+}
+
+type recoveryManager struct {
+	voice.Manager
+	old, fresh *recoveryConn
+	joins      int
+}
+
+func (m *recoveryManager) CreateConn(snowflake.ID) voice.Conn {
+	m.joins++
+	if !m.old.closed {
+		return m.old
+	}
+	return m.fresh
+}
+
+func TestVoiceRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "track.dca")
+	if err := os.WriteFile(path, []byte{1, 0, 10, 1, 0, 20}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	notReady := errors.New("shard is not ready")
+	for _, tc := range []struct {
+		name             string
+		oldErr, freshErr error
+		want             []byte
+	}{
+		{"resume failed frame and continue queue", nil, nil, []byte{20, 10, 20}},
+		{"retry speaking and continue queue", notReady, nil, []byte{10, 20, 10, 20}},
+		{"retire after one retry", notReady, notReady, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channel := snowflake.ID(4)
+			old := &recoveryConn{testVoiceConn: testVoiceConn{channelID: channel}, speakErr: tc.oldErr}
+			old.udp.failSecond = true
+			fresh := &recoveryConn{speakErr: tc.freshErr}
+			m := &recoveryManager{old: old, fresh: fresh}
+			client := &bot.Client{VoiceManager: m, Caches: cache.New(cache.WithCaches(cache.FlagVoiceStates))}
+			client.Caches.AddVoiceState(discordapi.VoiceState{GuildID: 1, UserID: 2, ChannelID: &channel})
+			vm := NewVoiceManager(time.Hour)
+			song := SongRequest{ChannelID: channel, RequestedBy: 2, FilePath: path}
+			state := vm.lockGuild(1, true)
+			state.conn = old
+			state.current = newPlayback(song)
+			state.queue = []SongRequest{song}
+			state.mu.Unlock()
+			vm.playQueue(client, 1, state, old, state.current)
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			state.stopIdleTimer()
+			if m.joins != 1 || !old.closed || !slices.Equal(fresh.udp.frames, tc.want) {
+				t.Fatalf("joins=%d closed=%t frames=%v", m.joins, old.closed, fresh.udp.frames)
+			}
+			if tc.freshErr != nil {
+				if !fresh.closed || vm.guilds[1] != nil {
+					t.Fatal("failed connection retained for next request")
+				}
+			} else if state.conn != fresh || fresh.closed {
+				t.Fatal("healthy replacement was not retained")
+			}
+		})
+	}
+}
 
 func TestPlaybackControlsRequireSameChannel(t *testing.T) {
 	manager := NewVoiceManager(time.Minute)

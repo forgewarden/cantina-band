@@ -27,6 +27,7 @@ const (
 var (
 	errWrongVoiceChannel = errors.New("you need to be in the bot's voice channel")
 	errVoiceUnavailable  = errors.New("bot is not currently in a voice channel")
+	errVoiceTransport    = errors.New("voice transport failed")
 	errNoPlayback        = errors.New("no song is currently playing")
 	errQueueFull         = fmt.Errorf("queue is full (max %d songs)", MaxQueueSize)
 )
@@ -43,6 +44,9 @@ type playback struct {
 	song   SongRequest
 	ctx    context.Context
 	cancel context.CancelFunc
+	// Only the playback worker advances these, after a successful write.
+	sentBytes  int
+	sentFrames int
 }
 
 func newPlayback(song SongRequest) *playback {
@@ -101,13 +105,18 @@ func (state *guildVoiceState) stopIdleTimer() {
 	}
 }
 
-func (vm *VoiceManager) retire(guildID snowflake.ID, state *guildVoiceState) {
-	state.stopIdleTimer()
+func (state *guildVoiceState) closeConn() {
 	if state.conn != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), voiceControlTimeout)
 		defer cancel()
 		state.conn.Close(ctx)
+		state.conn = nil
 	}
+}
+
+func (vm *VoiceManager) retire(guildID snowflake.ID, state *guildVoiceState) {
+	state.stopIdleTimer()
+	state.closeConn()
 	state.retired = true
 	vm.mu.Lock()
 	delete(vm.guilds, guildID)
@@ -189,12 +198,9 @@ func (vm *VoiceManager) SubmitSong(client *bot.Client, guildID snowflake.ID, son
 
 	state.stopIdleTimer()
 	if state.conn == nil || state.conn.ChannelID() == nil {
-		state.conn = client.VoiceManager.CreateConn(guildID)
-		ctx, cancel := context.WithTimeout(context.Background(), voiceJoinTimeout)
-		defer cancel()
-		if err := state.conn.Open(ctx, song.ChannelID, false, true); err != nil {
+		if err := state.join(context.Background(), client, guildID, song.ChannelID); err != nil {
 			vm.retire(guildID, state)
-			return 0, false, fmt.Errorf("failed to join voice channel: %w", err)
+			return 0, false, err
 		}
 	}
 	if err := state.authorize(song.ChannelID); err != nil {
@@ -211,11 +217,59 @@ func (vm *VoiceManager) SubmitSong(client *bot.Client, guildID snowflake.ID, son
 	return 0, true, nil
 }
 
+// Caller holds the guild lock. Disgo caches connections by guild until Close.
+func (state *guildVoiceState) join(ctx context.Context, client *bot.Client, guildID, channelID snowflake.ID) error {
+	state.closeConn()
+	state.conn = client.VoiceManager.CreateConn(guildID)
+	ctx, cancel := context.WithTimeout(ctx, voiceJoinTimeout)
+	defer cancel()
+	if err := state.conn.Open(ctx, channelID, false, true); err != nil {
+		return fmt.Errorf("failed to join voice channel: %w", err)
+	}
+	return nil
+}
+
+func (state *guildVoiceState) rejoin(client *bot.Client, guildID snowflake.ID, current *playback) (voice.Conn, error) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	song := current.song
+	if err := current.ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Don't undo a move or disconnect, or follow a requester to another channel.
+	if err := state.authorize(song.ChannelID); err != nil {
+		return nil, err
+	}
+	if memberVoiceChannel(client, guildID, song.RequestedBy) != song.ChannelID {
+		return nil, errWrongVoiceChannel
+	}
+	if err := state.join(current.ctx, client, guildID, song.ChannelID); err != nil {
+		return nil, err
+	}
+	if err := state.authorize(song.ChannelID); err != nil {
+		return nil, err
+	}
+	if memberVoiceChannel(client, guildID, song.RequestedBy) != song.ChannelID {
+		return nil, errWrongVoiceChannel
+	}
+	return state.conn, nil
+}
+
 func (vm *VoiceManager) playQueue(client *bot.Client, guildID snowflake.ID, state *guildVoiceState, conn voice.Conn, current *playback) {
 	for {
-		if err := streamTrack(current.ctx, conn, current.song); err != nil && current.ctx.Err() == nil {
+		err := streamTrack(current, conn)
+		if errors.Is(err, errVoiceTransport) && current.ctx.Err() == nil {
+			log.Printf("voice connection failed, attempting one rejoin: %v", err)
+			if fresh, joinErr := state.rejoin(client, guildID, current); joinErr != nil {
+				err = fmt.Errorf("%w: rejoin: %w", errVoiceTransport, joinErr)
+			} else {
+				conn = fresh
+				err = streamTrack(current, conn)
+			}
+		}
+		if err != nil && current.ctx.Err() == nil {
 			log.Printf("error playing %q: %v", current.song.SongName, err)
-			if current.song.MessageChannelID != 0 {
+			if current.song.MessageChannelID != 0 && !errors.Is(err, errVoiceTransport) {
 				sendMessage(client, current.song.MessageChannelID, fmt.Sprintf("Could not play **%s**.", current.song.SongName))
 			}
 		}
@@ -223,6 +277,14 @@ func (vm *VoiceManager) playQueue(client *bot.Client, guildID snowflake.ID, stat
 
 		state.mu.Lock()
 		state.current = nil
+		if errors.Is(err, errVoiceTransport) {
+			vm.retire(guildID, state)
+			state.mu.Unlock()
+			if current.song.MessageChannelID != 0 {
+				sendMessage(client, current.song.MessageChannelID, "Voice connection lost. Queue cleared. Please request a song to reconnect.")
+			}
+			return
+		}
 		if len(state.queue) == 0 || state.authorize(state.queue[0].ChannelID) != nil {
 			state.queue = nil
 			messageChannelID := current.song.MessageChannelID
@@ -245,7 +307,8 @@ func (vm *VoiceManager) playQueue(client *bot.Client, guildID snowflake.ID, stat
 	}
 }
 
-func streamTrack(ctx context.Context, conn voice.Conn, song SongRequest) error {
+func streamTrack(current *playback, conn voice.Conn) error {
+	ctx, song := current.ctx, current.song
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -254,12 +317,20 @@ func streamTrack(ctx context.Context, conn voice.Conn, song SongRequest) error {
 		return err
 	}
 	defer file.Close()
+	if current.sentBytes != 0 {
+		if _, err := file.Seek(int64(current.sentBytes), io.SeekStart); err != nil {
+			return err
+		}
+	}
 
 	speakingCtx, cancel := context.WithTimeout(ctx, voiceControlTimeout)
 	err = conn.SetSpeaking(speakingCtx, voice.SpeakingFlagMicrophone)
 	cancel()
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: set speaking: %w", errVoiceTransport, err)
 	}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), voiceControlTimeout)
@@ -281,8 +352,7 @@ func streamTrack(ctx context.Context, conn voice.Conn, song SongRequest) error {
 	defer ticker.Stop()
 	reader := bufio.NewReader(file)
 	var frame [maxOpusFrameBytes]byte
-	var size int
-	for frameCount := 0; ctx.Err() == nil; frameCount++ {
+	for ctx.Err() == nil {
 		n, err := readOpusFrame(reader, frame[:])
 		if err == io.EOF {
 			return nil
@@ -290,8 +360,7 @@ func streamTrack(ctx context.Context, conn voice.Conn, song SongRequest) error {
 		if err != nil {
 			return err
 		}
-		size += 2 + n
-		if frameCount >= maxTrackFrames || size > maxTrackBytes {
+		if current.sentFrames >= maxTrackFrames || current.sentBytes+2+n > maxTrackBytes {
 			return errors.New("track exceeds playback limits")
 		}
 
@@ -304,8 +373,10 @@ func streamTrack(ctx context.Context, conn voice.Conn, song SongRequest) error {
 			return errWrongVoiceChannel
 		}
 		if _, err := conn.UDP().Write(frame[:n]); err != nil {
-			return fmt.Errorf("send audio frame: %w", err)
+			return fmt.Errorf("%w: send audio frame: %w", errVoiceTransport, err)
 		}
+		current.sentFrames++
+		current.sentBytes += 2 + n
 	}
 	return ctx.Err()
 }
